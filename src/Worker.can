@@ -1,0 +1,416 @@
+effect module Worker where { command = MyCmd, subscription = MySub } exposing
+    ( WorkerId(..)
+    , SpawnConfig
+    , OutgoingMessage
+    , TransferMessage
+    , IncomingMessage
+    , ListenConfig
+    , spawn
+    , send
+    , sendWithTransfer
+    , listen
+    , listenAll
+    , terminate
+    , decodeMessage
+    , workerId
+    , workerIdToInt
+    , MySub(..)
+    , MyCmd(..)
+    , subMap
+    , cmdMap
+    , toListenMsg
+    )
+
+
+{-| Web Worker management with typed message passing.
+
+Provides a Cmd/Sub interface for spawning dedicated Web Workers,
+sending JSON-encoded messages, and receiving responses. Supports
+zero-copy transfer of ArrayBuffers via Transferable objects.
+
+
+# Types
+
+@docs WorkerId, SpawnConfig, OutgoingMessage, TransferMessage, IncomingMessage, ListenConfig
+
+
+# Commands
+
+@docs spawn, send, sendWithTransfer, terminate
+
+
+# Subscriptions
+
+@docs listen, listenAll
+
+
+# Helpers
+
+@docs decodeMessage, workerId, workerIdToInt
+
+-}
+
+
+foreign import javascript "external/worker.js" as WorkerFFI
+
+import Bytes exposing (Bytes)
+import Dict exposing (Dict)
+import Json.Decode
+import Json.Encode
+import Platform
+import Process
+import Task exposing (Task)
+import Worker.Error exposing (Error(..))
+import Worker.Internal exposing (SelfMsg(..))
+
+
+
+-- TYPES
+
+
+{-| Opaque identifier for a spawned worker.
+
+Used to target messages to a specific worker and to terminate it.
+Created by `spawn` and returned in the spawn result message.
+-}
+type WorkerId
+    = WorkerId Int
+
+
+{-| Configuration for spawning a worker. -}
+type alias SpawnConfig msg =
+    { scriptUrl : String
+    , onSpawned : WorkerId -> msg
+    , onError : Error -> msg
+    }
+
+
+{-| An outgoing message to send to a worker. -}
+type alias OutgoingMessage =
+    { workerId : WorkerId
+    , data : Json.Encode.Value
+    }
+
+
+{-| An outgoing message with transferable objects for zero-copy transfer. -}
+type alias TransferMessage =
+    { workerId : WorkerId
+    , data : Json.Encode.Value
+    , transfer : List Bytes
+    }
+
+
+{-| An incoming message from a worker. -}
+type alias IncomingMessage =
+    { workerId : WorkerId
+    , data : Json.Encode.Value
+    }
+
+
+{-| Configuration for receiving messages from workers. -}
+type alias ListenConfig msg =
+    { workerId : WorkerId
+    , onMessage : IncomingMessage -> msg
+    }
+
+
+
+-- COMMANDS
+
+
+{-| Spawn a new dedicated Web Worker.
+
+Creates a Worker running the script at the given URL. When the worker
+is ready, the `onSpawned` message is sent with the WorkerId. If
+spawning fails, `onError` is called.
+-}
+spawn : SpawnConfig msg -> Cmd msg
+spawn config =
+    command (Spawn config.scriptUrl config.onSpawned config.onError)
+
+
+{-| Send a JSON-encoded message to a worker.
+
+The data is serialized via structured cloning (deep copy). For large
+binary data, use `sendWithTransfer` instead.
+-}
+send : OutgoingMessage -> Cmd msg
+send msg =
+    command (Send (workerIdToInt msg.workerId) msg.data)
+
+
+{-| Send a message with transferable objects for zero-copy transfer.
+
+The Bytes values in the `transfer` list are transferred (not copied)
+to the worker. After transfer, the original Bytes values are detached
+and unusable in the main thread.
+-}
+sendWithTransfer : TransferMessage -> Cmd msg
+sendWithTransfer msg =
+    command (SendTransfer (workerIdToInt msg.workerId) msg.data msg.transfer)
+
+
+{-| Terminate a worker immediately.
+
+The worker thread is killed without cleanup. Any pending messages
+are discarded. The WorkerId becomes invalid after termination.
+-}
+terminate : WorkerId -> Cmd msg
+terminate wid =
+    command (Terminate (workerIdToInt wid))
+
+
+
+-- SUBSCRIPTIONS
+
+
+{-| Subscribe to messages from a specific worker. -}
+listen : ListenConfig msg -> Sub msg
+listen config =
+    subscription (Listen (workerIdToInt config.workerId) config.onMessage)
+
+
+{-| Subscribe to messages from multiple workers.
+
+Convenience for batching multiple `listen` subscriptions.
+-}
+listenAll : List (ListenConfig msg) -> Sub msg
+listenAll configs =
+    Sub.batch (List.map listen configs)
+
+
+
+-- HELPERS
+
+
+{-| Decode the data field of an incoming worker message.
+
+Convenience function for parsing the JSON payload.
+-}
+decodeMessage : Json.Decode.Decoder a -> IncomingMessage -> Result String a
+decodeMessage decoder incoming =
+    Json.Decode.decodeValue decoder incoming.data
+        |> Result.mapError Json.Decode.errorToString
+
+
+{-| Create a WorkerId from an integer.
+
+Used internally by the effect manager.
+-}
+workerId : Int -> WorkerId
+workerId n =
+    WorkerId n
+
+
+{-| Extract the integer from a WorkerId. -}
+workerIdToInt : WorkerId -> Int
+workerIdToInt wid =
+    case wid of
+        WorkerId n ->
+            n
+
+
+{-| Apply a listen callback to a message. Exposed for testing. -}
+toListenMsg : (IncomingMessage -> msg) -> IncomingMessage -> msg
+toListenMsg onMessage incoming =
+    onMessage incoming
+
+
+
+-- EFFECT MANAGER INTERNALS
+
+
+type MySub msg
+    = Listen Int (IncomingMessage -> msg)
+
+
+type MyCmd msg
+    = Spawn String (WorkerId -> msg) (Error -> msg)
+    | Send Int Json.Encode.Value
+    | SendTransfer Int Json.Encode.Value (List Bytes)
+    | Terminate Int
+
+
+subMap : (a -> b) -> MySub a -> MySub b
+subMap func sub =
+    case sub of
+        Listen wid onMessage ->
+            Listen wid (func << onMessage)
+
+
+cmdMap : (a -> b) -> MyCmd a -> MyCmd b
+cmdMap func cmd =
+    case cmd of
+        Spawn url onSpawned onError ->
+            Spawn url (func << onSpawned) (func << onError)
+
+        Send wid data ->
+            Send wid data
+
+        SendTransfer wid data transfer ->
+            SendTransfer wid data transfer
+
+        Terminate wid ->
+            Terminate wid
+
+
+
+-- STATE
+
+
+type alias State =
+    { workers : Dict Int WorkerEntry
+    , nextId : Int
+    }
+
+
+type alias WorkerEntry =
+    { handle : Json.Decode.Value
+    }
+
+
+
+-- INIT
+
+
+init : Task Never State
+init =
+    Task.succeed (State Dict.empty 0)
+
+
+
+-- ON EFFECTS
+
+
+onEffects : Platform.Router msg SelfMsg -> List (MyCmd msg) -> List (MySub msg) -> State -> Task Never State
+onEffects router cmds subs state =
+    processCommands router cmds subs state
+
+
+processCommands : Platform.Router msg SelfMsg -> List (MyCmd msg) -> List (MySub msg) -> State -> Task Never State
+processCommands router cmds subs state =
+    case cmds of
+        [] ->
+            Task.succeed state
+
+        cmd :: rest ->
+            processOneCommand router cmd subs state
+                |> Task.andThen (processCommands router rest subs)
+
+
+processOneCommand : Platform.Router msg SelfMsg -> MyCmd msg -> List (MySub msg) -> State -> Task Never State
+processOneCommand router cmd subs state =
+    case cmd of
+        Spawn url onSpawned onError ->
+            spawnWorker router url onSpawned onError state
+
+        Send wid data ->
+            sendToWorker wid data state
+
+        SendTransfer wid data transfer ->
+            sendWithTransferToWorker wid data transfer state
+
+        Terminate wid ->
+            terminateWorker wid state
+
+
+spawnWorker : Platform.Router msg SelfMsg -> String -> (WorkerId -> msg) -> (Error -> msg) -> State -> Task Never State
+spawnWorker router url onSpawned onError state =
+    let
+        wid =
+            state.nextId
+
+        sendSelf event =
+            Platform.sendToSelf router (decodeSelfEvent wid event)
+    in
+    WorkerFFI.spawnWorker url sendSelf
+        |> Task.andThen (finishSpawn router wid url onSpawned onError state)
+
+
+finishSpawn : Platform.Router msg SelfMsg -> Int -> String -> (WorkerId -> msg) -> (Error -> msg) -> State -> Json.Decode.Value -> Task Never State
+finishSpawn router wid url onSpawned onError state handle =
+    if WorkerFFI.isNull handle then
+        Platform.sendToApp router (onError (SpawnError ("Failed to create worker: " ++ url)))
+            |> Task.andThen (thenSucceed state)
+
+    else
+        let
+            entry =
+                WorkerEntry handle
+
+            newState =
+                { state
+                    | workers = Dict.insert wid entry state.workers
+                    , nextId = wid + 1
+                }
+        in
+        Platform.sendToApp router (onSpawned (WorkerId wid))
+            |> Task.andThen (thenSucceed newState)
+
+
+{-| Discard a value and succeed with the given state. -}
+thenSucceed : State -> () -> Task Never State
+thenSucceed s _ =
+    Task.succeed s
+
+
+sendToWorker : Int -> Json.Encode.Value -> State -> Task Never State
+sendToWorker wid data state =
+    case Dict.get wid state.workers of
+        Nothing ->
+            Task.succeed state
+
+        Just entry ->
+            WorkerFFI.sendMessage entry.handle data
+                |> Task.andThen (\_ -> Task.succeed state)
+
+
+sendWithTransferToWorker : Int -> Json.Encode.Value -> List Bytes -> State -> Task Never State
+sendWithTransferToWorker wid data transfer state =
+    case Dict.get wid state.workers of
+        Nothing ->
+            Task.succeed state
+
+        Just entry ->
+            WorkerFFI.sendWithTransfer entry.handle data transfer
+                |> Task.andThen (\_ -> Task.succeed state)
+
+
+terminateWorker : Int -> State -> Task Never State
+terminateWorker wid state =
+    case Dict.get wid state.workers of
+        Nothing ->
+            Task.succeed state
+
+        Just entry ->
+            WorkerFFI.terminateWorker entry.handle
+                |> Task.andThen (\_ ->
+                    Task.succeed { state | workers = Dict.remove wid state.workers }
+                )
+
+
+decodeSelfEvent : Int -> Json.Decode.Value -> SelfMsg
+decodeSelfEvent wid eventValue =
+    case WorkerFFI.decodeSelfMsg Worker.Internal.selfMsgDecoder eventValue of
+        Just selfMsg ->
+            Worker.Internal.mapSelfMsgId wid selfMsg
+
+        Nothing ->
+            WorkerErrorMsg wid "Unknown event" "unknown"
+
+
+
+-- SELF MSG
+
+
+onSelfMsg : Platform.Router msg SelfMsg -> SelfMsg -> State -> Task Never State
+onSelfMsg router selfMsg state =
+    case selfMsg of
+        WorkerMessage wid data ->
+            Task.succeed state
+
+        WorkerErrorMsg wid message location ->
+            Task.succeed state
+
+        WorkerReady wid ->
+            Task.succeed state

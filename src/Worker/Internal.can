@@ -1,0 +1,109 @@
+module Worker.Internal exposing
+    ( SelfMsg(..)
+    , selfMsgDecoder
+    , decodeSelfMsgByType
+    , mapSelfMsgId
+    )
+
+
+{-| Internal pure functions for the Worker effect module.
+
+These are separated from the effect module so they can be tested
+independently without needing browser Worker APIs.
+
+
+# Types
+
+@docs SelfMsg
+
+
+# Decoders
+
+@docs selfMsgDecoder, decodeSelfMsgByType
+
+
+# Mapping
+
+@docs mapSelfMsgId
+
+-}
+
+
+import Json.Decode
+import Json.Encode
+
+
+
+-- TYPES
+
+
+{-| Messages the effect manager sends to itself.
+
+- `WorkerMessage` - A message received from a worker. Contains the worker ID and the data payload.
+- `WorkerErrorMsg` - A runtime error from a worker. Contains the worker ID, error message, and source location.
+- `WorkerReady` - A worker has finished initializing. Contains the worker ID.
+-}
+type SelfMsg
+    = WorkerMessage Int Json.Decode.Value
+    | WorkerErrorMsg Int String String
+    | WorkerReady Int
+
+
+
+-- DECODERS
+
+
+{-| Decoder for self-messages from the JS side.
+
+Dispatches on the `$` field to determine the message type.
+-}
+selfMsgDecoder : Json.Decode.Decoder SelfMsg
+selfMsgDecoder =
+    Json.Decode.field "$" Json.Decode.string
+        |> Json.Decode.andThen decodeSelfMsgByType
+
+
+{-| Decode a SelfMsg variant by its type tag string.
+
+Recognizes "Message", "Error", and "Ready" tags.
+Returns a failing decoder for unknown tags.
+-}
+decodeSelfMsgByType : String -> Json.Decode.Decoder SelfMsg
+decodeSelfMsgByType msgType =
+    case msgType of
+        "Message" ->
+            Json.Decode.field "a" Json.Decode.value
+                |> Json.Decode.map (WorkerMessage 0)
+
+        "Error" ->
+            Json.Decode.map2 (WorkerErrorMsg 0)
+                (Json.Decode.field "a" Json.Decode.string)
+                (Json.Decode.field "b" Json.Decode.string)
+
+        "Ready" ->
+            Json.Decode.succeed (WorkerReady 0)
+
+        _ ->
+            Json.Decode.fail ("Unknown self message type: " ++ msgType)
+
+
+
+-- MAPPING
+
+
+{-| Replace the worker ID in a SelfMsg while preserving all other fields.
+
+Used to stamp the correct worker ID onto decoded messages,
+since the decoder always uses ID 0 as a placeholder.
+-}
+mapSelfMsgId : Int -> SelfMsg -> SelfMsg
+mapSelfMsgId wid selfMsg =
+    case selfMsg of
+        WorkerMessage _ data ->
+            WorkerMessage wid data
+
+        WorkerErrorMsg _ message location ->
+            WorkerErrorMsg wid message location
+
+        WorkerReady _ ->
+            WorkerReady wid

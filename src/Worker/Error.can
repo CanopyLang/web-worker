@@ -1,0 +1,119 @@
+module Worker.Error exposing
+    ( Error(..)
+    , toString
+    , isSpawnError
+    , isMessageError
+    , isWorkerError
+    , isTerminatedError
+    )
+
+
+{-| Error types for Web Worker operations.
+
+Provides a structured error type for all failure modes that can occur
+when spawning, communicating with, or managing Web Workers.
+
+
+# Types
+
+@docs Error
+
+
+# Queries
+
+@docs isSpawnError, isMessageError, isWorkerError, isTerminatedError
+
+
+# Display
+
+@docs toString
+
+-}
+
+
+
+-- TYPES
+
+
+{-| Errors that can occur during worker operations.
+
+- `SpawnError` - Failed to create the worker (e.g., script URL not found, CSP violation).
+- `MessageError` - Failed to encode or decode a message.
+- `WorkerError` - Runtime error inside the worker. First String is the error message,
+  second is the filename and line number.
+- `TerminatedError` - Attempted to send a message to a terminated worker.
+-}
+type Error
+    = SpawnError String
+    | MessageError String
+    | WorkerError String String
+    | TerminatedError
+
+
+
+-- QUERIES
+
+
+{-| Check if an error is a spawn failure. -}
+isSpawnError : Error -> Bool
+isSpawnError error =
+    case error of
+        SpawnError _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if an error is a message encoding/decoding failure. -}
+isMessageError : Error -> Bool
+isMessageError error =
+    case error of
+        MessageError _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if an error is a runtime error inside the worker. -}
+isWorkerError : Error -> Bool
+isWorkerError error =
+    case error of
+        WorkerError _ _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if an error is a terminated worker error. -}
+isTerminatedError : Error -> Bool
+isTerminatedError error =
+    case error of
+        TerminatedError ->
+            True
+
+        _ ->
+            False
+
+
+
+-- DISPLAY
+
+
+{-| Human-readable description of an error. -}
+toString : Error -> String
+toString error =
+    case error of
+        SpawnError reason ->
+            "Spawn error: " ++ reason
+
+        MessageError reason ->
+            "Message error: " ++ reason
+
+        WorkerError message location ->
+            "Worker error: " ++ message ++ " at " ++ location
+
+        TerminatedError ->
+            "Worker has been terminated"

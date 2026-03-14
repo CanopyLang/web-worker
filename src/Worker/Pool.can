@@ -1,0 +1,269 @@
+module Worker.Pool exposing
+    ( PoolId(..)
+    , PoolConfig
+    , PoolTask
+    , Distribution(..)
+    , defaultConfig
+    , poolId
+    , poolIdToInt
+    , distributionToString
+    , isRoundRobin
+    , isLeastBusy
+    , validateSize
+    , clampSize
+    , nextIndex
+    , selectWorker
+    , batchIndices
+    )
+
+
+{-| Worker pool for parallel task distribution.
+
+Provides types and helpers for managing a pool of identical workers
+that can process tasks in parallel using different distribution strategies.
+
+
+# Types
+
+@docs PoolId, PoolConfig, PoolTask, Distribution
+
+
+# Construction
+
+@docs defaultConfig, poolId, poolIdToInt
+
+
+# Distribution
+
+@docs distributionToString, isRoundRobin, isLeastBusy, nextIndex, selectWorker, batchIndices
+
+
+# Validation
+
+@docs validateSize, clampSize
+
+-}
+
+
+import Json.Encode
+import Worker.Error exposing (Error)
+
+
+
+-- TYPES
+
+
+{-| Opaque identifier for a worker pool.
+
+Created when a pool is spawned and used to submit tasks and
+manage the pool lifecycle.
+-}
+type PoolId
+    = PoolId Int
+
+
+{-| Configuration for creating a worker pool. -}
+type alias PoolConfig msg =
+    { scriptUrl : String
+    , size : Int
+    , onReady : PoolId -> msg
+    , onError : Error -> msg
+    }
+
+
+{-| A task to submit to the pool.
+
+The pool assigns the task to an available worker, sends the input,
+and delivers the result when the worker responds.
+-}
+type alias PoolTask msg =
+    { input : Json.Encode.Value
+    , onResult : Json.Encode.Value -> msg
+    }
+
+
+{-| Strategy for distributing tasks across pool workers.
+
+- `RoundRobin` - Distribute tasks to workers in order, cycling through the pool.
+- `LeastBusy` - Send tasks to the worker with the fewest pending tasks.
+-}
+type Distribution
+    = RoundRobin
+    | LeastBusy
+
+
+
+-- CONSTRUCTION
+
+
+{-| Create a PoolId from an integer.
+
+Used internally by the effect manager when creating pools.
+-}
+poolId : Int -> PoolId
+poolId n =
+    PoolId n
+
+
+{-| Extract the integer from a PoolId. -}
+poolIdToInt : PoolId -> Int
+poolIdToInt pid =
+    case pid of
+        PoolId n ->
+            n
+
+
+{-| Default pool configuration for a given script URL and size.
+
+Requires message constructors for the onReady and onError callbacks.
+-}
+defaultConfig : String -> Int -> (PoolId -> msg) -> (Error -> msg) -> PoolConfig msg
+defaultConfig url sz onReady onError =
+    { scriptUrl = url
+    , size = clampSize sz
+    , onReady = onReady
+    , onError = onError
+    }
+
+
+
+-- DISTRIBUTION
+
+
+{-| Human-readable name of a distribution strategy. -}
+distributionToString : Distribution -> String
+distributionToString dist =
+    case dist of
+        RoundRobin ->
+            "RoundRobin"
+
+        LeastBusy ->
+            "LeastBusy"
+
+
+{-| Check if the distribution strategy is RoundRobin. -}
+isRoundRobin : Distribution -> Bool
+isRoundRobin dist =
+    case dist of
+        RoundRobin ->
+            True
+
+        LeastBusy ->
+            False
+
+
+{-| Check if the distribution strategy is LeastBusy. -}
+isLeastBusy : Distribution -> Bool
+isLeastBusy dist =
+    case dist of
+        RoundRobin ->
+            False
+
+        LeastBusy ->
+            True
+
+
+{-| Calculate the next worker index for round-robin distribution.
+
+Given the current index and pool size, returns the next index
+wrapping around to 0 when reaching the end.
+-}
+nextIndex : Int -> Int -> Int
+nextIndex current sz =
+    if sz <= 0 then
+        0
+
+    else
+        modBy sz (current + 1)
+
+
+{-| Select a worker index based on the distribution strategy.
+
+For RoundRobin, returns the current index and increments.
+For LeastBusy, returns the index with the minimum pending count.
+The pending counts are provided as a list of (index, count) pairs.
+-}
+selectWorker : Distribution -> Int -> Int -> List ( Int, Int ) -> ( Int, Int )
+selectWorker dist currentIdx sz pendingCounts =
+    case dist of
+        RoundRobin ->
+            ( currentIdx, nextIndex currentIdx sz )
+
+        LeastBusy ->
+            findLeastBusy currentIdx pendingCounts
+
+
+{-| Find the worker with the fewest pending tasks. -}
+findLeastBusy : Int -> List ( Int, Int ) -> ( Int, Int )
+findLeastBusy fallback counts =
+    case counts of
+        [] ->
+            ( fallback, fallback )
+
+        ( idx, count ) :: rest ->
+            findLeastBusyHelper idx count rest
+
+
+{-| Helper to iterate through remaining counts to find the minimum. -}
+findLeastBusyHelper : Int -> Int -> List ( Int, Int ) -> ( Int, Int )
+findLeastBusyHelper bestIdx bestCount remaining =
+    case remaining of
+        [] ->
+            ( bestIdx, bestIdx )
+
+        ( idx, count ) :: rest ->
+            if count < bestCount then
+                findLeastBusyHelper idx count rest
+
+            else
+                findLeastBusyHelper bestIdx bestCount rest
+
+
+{-| Generate a list of worker indices for a batch of tasks using round-robin.
+
+Given the starting index, pool size, and number of tasks, returns
+a list of indices assigned to each task.
+-}
+batchIndices : Int -> Int -> Int -> List Int
+batchIndices startIdx sz count =
+    batchIndicesHelper startIdx sz count []
+        |> List.reverse
+
+
+{-| Helper for generating batch indices. -}
+batchIndicesHelper : Int -> Int -> Int -> List Int -> List Int
+batchIndicesHelper currentIdx sz remaining acc =
+    if remaining <= 0 then
+        acc
+
+    else if sz <= 0 then
+        acc
+
+    else
+        batchIndicesHelper (nextIndex currentIdx sz) sz (remaining - 1) (currentIdx :: acc)
+
+
+
+-- VALIDATION
+
+
+{-| Validate that a pool size is within acceptable bounds.
+
+Returns `Ok size` for sizes between 1 and 64, or `Err` with a message.
+-}
+validateSize : Int -> Result String Int
+validateSize sz =
+    if sz < 1 then
+        Err "Pool size must be at least 1"
+
+    else if sz > 64 then
+        Err "Pool size must be at most 64"
+
+    else
+        Ok sz
+
+
+{-| Clamp a pool size to the valid range of 1 to 64. -}
+clampSize : Int -> Int
+clampSize sz =
+    clamp 1 64 sz

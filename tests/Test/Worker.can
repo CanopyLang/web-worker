@@ -1,0 +1,700 @@
+module Test.Worker exposing (main, tests)
+
+import Basics exposing (..)
+import Bytes exposing (Bytes)
+import Expect
+import Json.Decode
+import Json.Encode
+import Test exposing (..)
+import Worker exposing (IncomingMessage, WorkerId(..))
+import Worker.Error exposing (Error(..))
+import Worker.Internal exposing (SelfMsg(..))
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Worker"
+        [ workerIdTests
+        , decodeMessageTests
+        , cmdMapTests
+        , subMapTests
+        , helperTests
+        , selfMsgDecoderTests
+        , mapSelfMsgIdTests
+        , decodeSelfMsgByTypeTests
+        , typeAliasConstructorTests
+        ]
+
+
+workerIdTests : Test
+workerIdTests =
+    describe "WorkerId"
+        [ test "workerId creates from int" <|
+            \() ->
+                Worker.workerIdToInt (Worker.workerId 3)
+                    |> Expect.equal 3
+        , test "workerId 0" <|
+            \() ->
+                Worker.workerIdToInt (Worker.workerId 0)
+                    |> Expect.equal 0
+        , test "workerId large" <|
+            \() ->
+                Worker.workerIdToInt (Worker.workerId 9999)
+                    |> Expect.equal 9999
+        , test "workerIdToInt roundtrips" <|
+            \() ->
+                Worker.workerIdToInt (Worker.workerId 17)
+                    |> Expect.equal 17
+        , test "WorkerId constructor directly" <|
+            \() ->
+                Worker.workerIdToInt (WorkerId 55)
+                    |> Expect.equal 55
+        ]
+
+
+decodeMessageTests : Test
+decodeMessageTests =
+    describe "decodeMessage"
+        [ test "decodes int" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.int 42
+                        }
+                in
+                Worker.decodeMessage Json.Decode.int incoming
+                    |> Expect.equal (Ok 42)
+        , test "decodes string" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 1
+                        , data = Json.Encode.string "hello"
+                        }
+                in
+                Worker.decodeMessage Json.Decode.string incoming
+                    |> Expect.equal (Ok "hello")
+        , test "decodes object field" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.object
+                            [ ( "name", Json.Encode.string "test" ) ]
+                        }
+                in
+                Worker.decodeMessage (Json.Decode.field "name" Json.Decode.string) incoming
+                    |> Expect.equal (Ok "test")
+        , test "fails on type mismatch" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.string "not a number"
+                        }
+                in
+                case Worker.decodeMessage Json.Decode.int incoming of
+                    Err _ ->
+                        Expect.pass
+
+                    Ok _ ->
+                        Expect.fail "Expected Err"
+        , test "fails on missing field" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.object []
+                        }
+                in
+                case Worker.decodeMessage (Json.Decode.field "missing" Json.Decode.string) incoming of
+                    Err _ ->
+                        Expect.pass
+
+                    Ok _ ->
+                        Expect.fail "Expected Err"
+        , test "decodes list" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.list Json.Encode.int [ 1, 2, 3 ]
+                        }
+                in
+                Worker.decodeMessage (Json.Decode.list Json.Decode.int) incoming
+                    |> Expect.equal (Ok [ 1, 2, 3 ])
+        , test "decodes bool" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.bool True
+                        }
+                in
+                Worker.decodeMessage Json.Decode.bool incoming
+                    |> Expect.equal (Ok True)
+        , test "decodes float" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.float 3.14
+                        }
+                in
+                Worker.decodeMessage Json.Decode.float incoming
+                    |> Expect.equal (Ok 3.14)
+        , test "decodes null" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.null
+                        }
+                in
+                Worker.decodeMessage (Json.Decode.null "default") incoming
+                    |> Expect.equal (Ok "default")
+        ]
+
+
+cmdMapTests : Test
+cmdMapTests =
+    describe "cmdMap"
+        [ test "maps Spawn preserves url" <|
+            \() ->
+                let
+                    original =
+                        Worker.Spawn "test.js" (\wid -> "spawned") (\err -> "error")
+
+                    mapped =
+                        Worker.cmdMap String.toUpper original
+                in
+                case mapped of
+                    Worker.Spawn url _ _ ->
+                        Expect.equal "test.js" url
+
+                    _ ->
+                        Expect.fail "Expected Spawn"
+        , test "maps Send preserving data" <|
+            \() ->
+                case Worker.cmdMap String.toUpper (Worker.Send 5 (Json.Encode.string "hi")) of
+                    Worker.Send wid _ ->
+                        Expect.equal 5 wid
+
+                    _ ->
+                        Expect.fail "Expected Send"
+        , test "maps Terminate preserving id" <|
+            \() ->
+                case Worker.cmdMap String.toUpper (Worker.Terminate 7) of
+                    Worker.Terminate wid ->
+                        Expect.equal 7 wid
+
+                    _ ->
+                        Expect.fail "Expected Terminate"
+        , test "maps SendTransfer preserving data" <|
+            \() ->
+                case Worker.cmdMap String.toUpper (Worker.SendTransfer 3 (Json.Encode.int 1) []) of
+                    Worker.SendTransfer wid _ _ ->
+                        Expect.equal 3 wid
+
+                    _ ->
+                        Expect.fail "Expected SendTransfer"
+        , test "Spawn cmdMap applies func to onSpawned result" <|
+            \() ->
+                let
+                    original =
+                        Worker.Spawn "w.js" (\wid -> "id:" ++ String.fromInt (Worker.workerIdToInt wid)) (\err -> "err")
+
+                    mapped =
+                        Worker.cmdMap String.toUpper original
+                in
+                case mapped of
+                    Worker.Spawn _ onSpawned _ ->
+                        onSpawned (Worker.workerId 1)
+                            |> Expect.equal "ID:1"
+
+                    _ ->
+                        Expect.fail "Expected Spawn"
+        , test "Spawn cmdMap applies func to onError result" <|
+            \() ->
+                let
+                    original =
+                        Worker.Spawn "w.js" (\wid -> "ok") (\err -> "fail")
+
+                    mapped =
+                        Worker.cmdMap String.toUpper original
+                in
+                case mapped of
+                    Worker.Spawn _ _ onError ->
+                        onError (SpawnError "x")
+                            |> Expect.equal "FAIL"
+
+                    _ ->
+                        Expect.fail "Expected Spawn"
+        , test "Send cmdMap preserves value" <|
+            \() ->
+                let
+                    val =
+                        Json.Encode.string "payload"
+
+                    mapped =
+                        Worker.cmdMap identity (Worker.Send 1 val)
+                in
+                case mapped of
+                    Worker.Send _ d ->
+                        Json.Decode.decodeValue Json.Decode.string d
+                            |> Expect.equal (Ok "payload")
+
+                    _ ->
+                        Expect.fail "Expected Send"
+        , test "SendTransfer cmdMap preserves empty transfer list" <|
+            \() ->
+                case Worker.cmdMap identity (Worker.SendTransfer 2 Json.Encode.null []) of
+                    Worker.SendTransfer _ _ transfers ->
+                        List.length transfers
+                            |> Expect.equal 0
+
+                    _ ->
+                        Expect.fail "Expected SendTransfer"
+        ]
+
+
+subMapTests : Test
+subMapTests =
+    describe "subMap"
+        [ test "maps Listen preserving worker id" <|
+            \() ->
+                let
+                    original =
+                        Worker.Listen 4 (\msg -> msg)
+
+                    mapped =
+                        Worker.subMap identity original
+                in
+                case mapped of
+                    Worker.Listen wid _ ->
+                        Expect.equal 4 wid
+        , test "subMap applies function to callback result" <|
+            \() ->
+                let
+                    original =
+                        Worker.Listen 1 (\msg -> String.fromInt (Worker.workerIdToInt msg.workerId))
+
+                    mapped =
+                        Worker.subMap String.toUpper original
+
+                    incoming =
+                        { workerId = Worker.workerId 7
+                        , data = Json.Encode.null
+                        }
+                in
+                case mapped of
+                    Worker.Listen _ onMessage ->
+                        onMessage incoming
+                            |> Expect.equal "7"
+        , test "subMap preserves id with different function" <|
+            \() ->
+                let
+                    original =
+                        Worker.Listen 99 (\msg -> "x")
+
+                    mapped =
+                        Worker.subMap (\s -> s ++ "!") original
+                in
+                case mapped of
+                    Worker.Listen wid _ ->
+                        Expect.equal 99 wid
+        ]
+
+
+helperTests : Test
+helperTests =
+    describe "helpers"
+        [ test "toListenMsg applies callback" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 1
+                        , data = Json.Encode.string "test"
+                        }
+
+                    handler msg =
+                        "got: " ++ String.fromInt (Worker.workerIdToInt msg.workerId)
+                in
+                Worker.toListenMsg handler incoming
+                    |> Expect.equal "got: 1"
+        , test "toListenMsg with different callback" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 0
+                        , data = Json.Encode.int 99
+                        }
+
+                    handler msg =
+                        case Json.Decode.decodeValue Json.Decode.int msg.data of
+                            Ok n ->
+                                String.fromInt n
+
+                            Err _ ->
+                                "error"
+                in
+                Worker.toListenMsg handler incoming
+                    |> Expect.equal "99"
+        , test "toListenMsg passes full message" <|
+            \() ->
+                let
+                    incoming =
+                        { workerId = Worker.workerId 5
+                        , data = Json.Encode.string "payload"
+                        }
+
+                    handler msg =
+                        case Json.Decode.decodeValue Json.Decode.string msg.data of
+                            Ok s ->
+                                s
+
+                            Err _ ->
+                                "err"
+                in
+                Worker.toListenMsg handler incoming
+                    |> Expect.equal "payload"
+        ]
+
+
+selfMsgDecoderTests : Test
+selfMsgDecoderTests =
+    describe "selfMsgDecoder"
+        [ test "decodes Message type" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Message" )
+                            , ( "a", Json.Encode.int 42 )
+                            ]
+                in
+                case Json.Decode.decodeValue Worker.Internal.selfMsgDecoder json of
+                    Ok (WorkerMessage wid _) ->
+                        Expect.equal 0 wid
+
+                    _ ->
+                        Expect.fail "Expected WorkerMessage"
+        , test "decodes Error type" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Error" )
+                            , ( "a", Json.Encode.string "crash" )
+                            , ( "b", Json.Encode.string "worker.js:10" )
+                            ]
+                in
+                case Json.Decode.decodeValue Worker.Internal.selfMsgDecoder json of
+                    Ok (WorkerErrorMsg wid msg loc) ->
+                        Expect.equal "crash" msg
+
+                    _ ->
+                        Expect.fail "Expected WorkerErrorMsg"
+        , test "decodes Error location" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Error" )
+                            , ( "a", Json.Encode.string "ref error" )
+                            , ( "b", Json.Encode.string "script.js:5" )
+                            ]
+                in
+                case Json.Decode.decodeValue Worker.Internal.selfMsgDecoder json of
+                    Ok (WorkerErrorMsg _ _ loc) ->
+                        Expect.equal "script.js:5" loc
+
+                    _ ->
+                        Expect.fail "Expected WorkerErrorMsg"
+        , test "decodes Ready type" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Ready" )
+                            ]
+                in
+                case Json.Decode.decodeValue Worker.Internal.selfMsgDecoder json of
+                    Ok (WorkerReady wid) ->
+                        Expect.equal 0 wid
+
+                    _ ->
+                        Expect.fail "Expected WorkerReady"
+        , test "fails on unknown type" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Unknown" )
+                            ]
+                in
+                case Json.Decode.decodeValue Worker.Internal.selfMsgDecoder json of
+                    Err _ ->
+                        Expect.pass
+
+                    Ok _ ->
+                        Expect.fail "Expected decode failure"
+        , test "fails on missing type field" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "data", Json.Encode.int 1 )
+                            ]
+                in
+                case Json.Decode.decodeValue Worker.Internal.selfMsgDecoder json of
+                    Err _ ->
+                        Expect.pass
+
+                    Ok _ ->
+                        Expect.fail "Expected decode failure"
+        ]
+
+
+mapSelfMsgIdTests : Test
+mapSelfMsgIdTests =
+    describe "mapSelfMsgId"
+        [ test "maps WorkerMessage id" <|
+            \() ->
+                case Worker.Internal.mapSelfMsgId 5 (WorkerMessage 0 Json.Encode.null) of
+                    WorkerMessage wid _ ->
+                        Expect.equal 5 wid
+
+                    _ ->
+                        Expect.fail "Expected WorkerMessage"
+        , test "maps WorkerMessage preserves data" <|
+            \() ->
+                let
+                    val =
+                        Json.Encode.string "hello"
+                in
+                case Worker.Internal.mapSelfMsgId 3 (WorkerMessage 0 val) of
+                    WorkerMessage _ data ->
+                        Json.Decode.decodeValue Json.Decode.string data
+                            |> Expect.equal (Ok "hello")
+
+                    _ ->
+                        Expect.fail "Expected WorkerMessage"
+        , test "maps WorkerErrorMsg id" <|
+            \() ->
+                case Worker.Internal.mapSelfMsgId 7 (WorkerErrorMsg 0 "err" "loc") of
+                    WorkerErrorMsg wid _ _ ->
+                        Expect.equal 7 wid
+
+                    _ ->
+                        Expect.fail "Expected WorkerErrorMsg"
+        , test "maps WorkerErrorMsg preserves message" <|
+            \() ->
+                case Worker.Internal.mapSelfMsgId 2 (WorkerErrorMsg 0 "my error" "file.js:1") of
+                    WorkerErrorMsg _ msg _ ->
+                        Expect.equal "my error" msg
+
+                    _ ->
+                        Expect.fail "Expected WorkerErrorMsg"
+        , test "maps WorkerErrorMsg preserves location" <|
+            \() ->
+                case Worker.Internal.mapSelfMsgId 2 (WorkerErrorMsg 0 "err" "file.js:99") of
+                    WorkerErrorMsg _ _ loc ->
+                        Expect.equal "file.js:99" loc
+
+                    _ ->
+                        Expect.fail "Expected WorkerErrorMsg"
+        , test "maps WorkerReady id" <|
+            \() ->
+                case Worker.Internal.mapSelfMsgId 10 (WorkerReady 0) of
+                    WorkerReady wid ->
+                        Expect.equal 10 wid
+
+                    _ ->
+                        Expect.fail "Expected WorkerReady"
+        ]
+
+
+decodeSelfMsgByTypeTests : Test
+decodeSelfMsgByTypeTests =
+    describe "decodeSelfMsgByType"
+        [ test "Message decoder extracts value" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "a", Json.Encode.string "data" )
+                            ]
+                in
+                case Json.Decode.decodeValue (Worker.Internal.decodeSelfMsgByType "Message") json of
+                    Ok (WorkerMessage 0 data) ->
+                        Json.Decode.decodeValue Json.Decode.string data
+                            |> Expect.equal (Ok "data")
+
+                    _ ->
+                        Expect.fail "Expected WorkerMessage with data"
+        , test "Error decoder extracts message" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "a", Json.Encode.string "type error" )
+                            , ( "b", Json.Encode.string "main.js:42" )
+                            ]
+                in
+                case Json.Decode.decodeValue (Worker.Internal.decodeSelfMsgByType "Error") json of
+                    Ok (WorkerErrorMsg 0 msg loc) ->
+                        Expect.equal "type error" msg
+
+                    _ ->
+                        Expect.fail "Expected WorkerErrorMsg"
+        , test "Error decoder extracts location" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object
+                            [ ( "a", Json.Encode.string "ref" )
+                            , ( "b", Json.Encode.string "app.js:100" )
+                            ]
+                in
+                case Json.Decode.decodeValue (Worker.Internal.decodeSelfMsgByType "Error") json of
+                    Ok (WorkerErrorMsg 0 _ loc) ->
+                        Expect.equal "app.js:100" loc
+
+                    _ ->
+                        Expect.fail "Expected WorkerErrorMsg"
+        , test "Ready decoder produces WorkerReady 0" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object []
+                in
+                case Json.Decode.decodeValue (Worker.Internal.decodeSelfMsgByType "Ready") json of
+                    Ok (WorkerReady 0) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "Expected WorkerReady 0"
+        , test "unknown type produces failure" <|
+            \() ->
+                let
+                    json =
+                        Json.Encode.object []
+                in
+                case Json.Decode.decodeValue (Worker.Internal.decodeSelfMsgByType "Bogus") json of
+                    Err _ ->
+                        Expect.pass
+
+                    Ok _ ->
+                        Expect.fail "Expected failure for unknown type"
+        , test "empty string type produces failure" <|
+            \() ->
+                case Json.Decode.decodeValue (Worker.Internal.decodeSelfMsgByType "") (Json.Encode.object []) of
+                    Err _ ->
+                        Expect.pass
+
+                    Ok _ ->
+                        Expect.fail "Expected failure for empty type"
+        ]
+
+
+typeAliasConstructorTests : Test
+typeAliasConstructorTests =
+    describe "type alias constructors"
+        [ test "SpawnConfig positional constructor" <|
+            \() ->
+                let
+                    config =
+                        Worker.SpawnConfig "worker.js" (\wid -> "spawned") (\err -> "error")
+                in
+                Expect.equal "worker.js" config.scriptUrl
+        , test "SpawnConfig onSpawned callback works" <|
+            \() ->
+                let
+                    config =
+                        Worker.SpawnConfig "w.js" (\wid -> Worker.workerIdToInt wid) (\_ -> -1)
+                in
+                config.onSpawned (Worker.workerId 3)
+                    |> Expect.equal 3
+        , test "SpawnConfig onError callback works" <|
+            \() ->
+                let
+                    config =
+                        Worker.SpawnConfig "w.js" (\_ -> -1) (\err -> 42)
+                in
+                config.onError (SpawnError "fail")
+                    |> Expect.equal 42
+        , test "OutgoingMessage positional constructor" <|
+            \() ->
+                let
+                    msg =
+                        Worker.OutgoingMessage (Worker.workerId 1) (Json.Encode.string "data")
+                in
+                Worker.workerIdToInt msg.workerId
+                    |> Expect.equal 1
+        , test "OutgoingMessage data field" <|
+            \() ->
+                let
+                    msg =
+                        Worker.OutgoingMessage (Worker.workerId 0) (Json.Encode.int 99)
+                in
+                Json.Decode.decodeValue Json.Decode.int msg.data
+                    |> Expect.equal (Ok 99)
+        , test "TransferMessage positional constructor" <|
+            \() ->
+                let
+                    msg =
+                        Worker.TransferMessage (Worker.workerId 2) (Json.Encode.string "x") []
+                in
+                Worker.workerIdToInt msg.workerId
+                    |> Expect.equal 2
+        , test "TransferMessage transfer field" <|
+            \() ->
+                let
+                    msg =
+                        Worker.TransferMessage (Worker.workerId 0) Json.Encode.null []
+                in
+                List.length msg.transfer
+                    |> Expect.equal 0
+        , test "IncomingMessage positional constructor" <|
+            \() ->
+                let
+                    msg =
+                        Worker.IncomingMessage (Worker.workerId 5) (Json.Encode.string "hi")
+                in
+                Worker.workerIdToInt msg.workerId
+                    |> Expect.equal 5
+        , test "IncomingMessage data via positional constructor" <|
+            \() ->
+                let
+                    msg =
+                        Worker.IncomingMessage (Worker.workerId 0) (Json.Encode.bool True)
+                in
+                Json.Decode.decodeValue Json.Decode.bool msg.data
+                    |> Expect.equal (Ok True)
+        , test "ListenConfig positional constructor" <|
+            \() ->
+                let
+                    config =
+                        Worker.ListenConfig (Worker.workerId 3) (\incoming -> "got it")
+                in
+                Worker.workerIdToInt config.workerId
+                    |> Expect.equal 3
+        , test "ListenConfig onMessage callback works" <|
+            \() ->
+                let
+                    config =
+                        Worker.ListenConfig (Worker.workerId 0) (\incoming -> Worker.workerIdToInt incoming.workerId)
+
+                    msg =
+                        Worker.IncomingMessage (Worker.workerId 7) Json.Encode.null
+                in
+                config.onMessage msg
+                    |> Expect.equal 7
+        ]

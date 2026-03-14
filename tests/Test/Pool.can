@@ -1,0 +1,412 @@
+module Test.Pool exposing (main, tests)
+
+import Basics exposing (..)
+import List
+import Test exposing (..)
+import Expect
+import Json.Encode
+import Json.Decode
+import Worker.Pool exposing
+    ( PoolId(..), Distribution(..)
+    , poolId, poolIdToInt
+    , distributionToString, isRoundRobin, isLeastBusy
+    , validateSize, clampSize
+    , nextIndex, selectWorker, batchIndices
+    , defaultConfig
+    )
+import Worker.Error exposing (Error(..))
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Worker.Pool"
+        [ poolIdTests
+        , distributionTests
+        , validationTests
+        , nextIndexTests
+        , selectWorkerTests
+        , batchIndicesTests
+        , defaultConfigTests
+        , typeAliasConstructorTests
+        ]
+
+
+
+-- POOL ID
+
+
+poolIdTests : Test
+poolIdTests =
+    describe "PoolId"
+        [ test "poolId creates from int" <|
+            \() ->
+                poolIdToInt (poolId 5)
+                    |> Expect.equal 5
+        , test "poolId 0" <|
+            \() ->
+                poolIdToInt (poolId 0)
+                    |> Expect.equal 0
+        , test "poolId large value" <|
+            \() ->
+                poolIdToInt (poolId 9999)
+                    |> Expect.equal 9999
+        , test "poolId negative" <|
+            \() ->
+                poolIdToInt (poolId -1)
+                    |> Expect.equal -1
+        , test "PoolId constructor directly" <|
+            \() ->
+                poolIdToInt (PoolId 42)
+                    |> Expect.equal 42
+        , test "poolIdToInt roundtrips" <|
+            \() ->
+                poolIdToInt (poolId 17)
+                    |> Expect.equal 17
+        ]
+
+
+
+-- DISTRIBUTION
+
+
+distributionTests : Test
+distributionTests =
+    describe "Distribution"
+        [ test "distributionToString RoundRobin" <|
+            \() ->
+                distributionToString RoundRobin
+                    |> Expect.equal "RoundRobin"
+        , test "distributionToString LeastBusy" <|
+            \() ->
+                distributionToString LeastBusy
+                    |> Expect.equal "LeastBusy"
+        , test "isRoundRobin RoundRobin" <|
+            \() ->
+                isRoundRobin RoundRobin
+                    |> Expect.equal True
+        , test "isRoundRobin LeastBusy" <|
+            \() ->
+                isRoundRobin LeastBusy
+                    |> Expect.equal False
+        , test "isLeastBusy LeastBusy" <|
+            \() ->
+                isLeastBusy LeastBusy
+                    |> Expect.equal True
+        , test "isLeastBusy RoundRobin" <|
+            \() ->
+                isLeastBusy RoundRobin
+                    |> Expect.equal False
+        ]
+
+
+
+-- VALIDATION
+
+
+validationTests : Test
+validationTests =
+    describe "validation"
+        [ test "validateSize accepts 1" <|
+            \() ->
+                validateSize 1
+                    |> Expect.equal (Ok 1)
+        , test "validateSize accepts 64" <|
+            \() ->
+                validateSize 64
+                    |> Expect.equal (Ok 64)
+        , test "validateSize accepts middle value" <|
+            \() ->
+                validateSize 8
+                    |> Expect.equal (Ok 8)
+        , test "validateSize rejects 0" <|
+            \() ->
+                case validateSize 0 of
+                    Err msg ->
+                        String.contains "at least 1" msg |> Expect.equal True
+
+                    Ok _ ->
+                        Expect.fail "Expected Err"
+        , test "validateSize rejects negative" <|
+            \() ->
+                case validateSize -5 of
+                    Err _ -> Expect.pass
+                    Ok _ -> Expect.fail "Expected Err"
+        , test "validateSize rejects 65" <|
+            \() ->
+                case validateSize 65 of
+                    Err msg ->
+                        String.contains "at most 64" msg |> Expect.equal True
+
+                    Ok _ ->
+                        Expect.fail "Expected Err"
+        , test "validateSize rejects 100" <|
+            \() ->
+                case validateSize 100 of
+                    Err _ -> Expect.pass
+                    Ok _ -> Expect.fail "Expected Err"
+        , test "clampSize clamps 0 to 1" <|
+            \() ->
+                clampSize 0
+                    |> Expect.equal 1
+        , test "clampSize clamps negative to 1" <|
+            \() ->
+                clampSize -10
+                    |> Expect.equal 1
+        , test "clampSize clamps 100 to 64" <|
+            \() ->
+                clampSize 100
+                    |> Expect.equal 64
+        , test "clampSize preserves valid value" <|
+            \() ->
+                clampSize 8
+                    |> Expect.equal 8
+        , test "clampSize preserves 1" <|
+            \() ->
+                clampSize 1
+                    |> Expect.equal 1
+        , test "clampSize preserves 64" <|
+            \() ->
+                clampSize 64
+                    |> Expect.equal 64
+        ]
+
+
+
+-- NEXT INDEX
+
+
+nextIndexTests : Test
+nextIndexTests =
+    describe "nextIndex"
+        [ test "wraps around" <|
+            \() ->
+                nextIndex 3 4
+                    |> Expect.equal 0
+        , test "increments normally" <|
+            \() ->
+                nextIndex 0 4
+                    |> Expect.equal 1
+        , test "increments middle" <|
+            \() ->
+                nextIndex 2 4
+                    |> Expect.equal 3
+        , test "wraps at boundary" <|
+            \() ->
+                nextIndex 7 8
+                    |> Expect.equal 0
+        , test "single worker pool" <|
+            \() ->
+                nextIndex 0 1
+                    |> Expect.equal 0
+        , test "zero pool size returns 0" <|
+            \() ->
+                nextIndex 5 0
+                    |> Expect.equal 0
+        , test "negative pool size returns 0" <|
+            \() ->
+                nextIndex 3 -1
+                    |> Expect.equal 0
+        ]
+
+
+
+-- SELECT WORKER
+
+
+selectWorkerTests : Test
+selectWorkerTests =
+    describe "selectWorker"
+        [ test "RoundRobin returns current index" <|
+            \() ->
+                let
+                    ( selected, _ ) = selectWorker RoundRobin 2 4 []
+                in
+                selected |> Expect.equal 2
+        , test "RoundRobin advances next index" <|
+            \() ->
+                let
+                    ( _, next ) = selectWorker RoundRobin 2 4 []
+                in
+                next |> Expect.equal 3
+        , test "RoundRobin wraps around" <|
+            \() ->
+                let
+                    ( selected, next ) = selectWorker RoundRobin 3 4 []
+                in
+                ( selected, next ) |> Expect.equal ( 3, 0 )
+        , test "LeastBusy picks worker with fewest tasks" <|
+            \() ->
+                let
+                    ( selected, _ ) = selectWorker LeastBusy 0 4 [ ( 0, 5 ), ( 1, 2 ), ( 2, 8 ), ( 3, 3 ) ]
+                in
+                selected |> Expect.equal 1
+        , test "LeastBusy picks first worker with zero tasks" <|
+            \() ->
+                let
+                    ( selected, _ ) = selectWorker LeastBusy 0 4 [ ( 0, 3 ), ( 1, 0 ), ( 2, 1 ), ( 3, 0 ) ]
+                in
+                selected |> Expect.equal 1
+        , test "LeastBusy with empty counts uses fallback" <|
+            \() ->
+                let
+                    ( selected, _ ) = selectWorker LeastBusy 2 4 []
+                in
+                selected |> Expect.equal 2
+        , test "LeastBusy with single worker" <|
+            \() ->
+                let
+                    ( selected, _ ) = selectWorker LeastBusy 0 1 [ ( 0, 10 ) ]
+                in
+                selected |> Expect.equal 0
+        ]
+
+
+
+-- BATCH INDICES
+
+
+batchIndicesTests : Test
+batchIndicesTests =
+    describe "batchIndices"
+        [ test "generates indices for 4 tasks across 2 workers" <|
+            \() ->
+                batchIndices 0 2 4
+                    |> Expect.equal [ 0, 1, 0, 1 ]
+        , test "generates indices for 3 tasks across 3 workers" <|
+            \() ->
+                batchIndices 0 3 3
+                    |> Expect.equal [ 0, 1, 2 ]
+        , test "starting from non-zero index" <|
+            \() ->
+                batchIndices 2 4 3
+                    |> Expect.equal [ 2, 3, 0 ]
+        , test "zero tasks produces empty list" <|
+            \() ->
+                batchIndices 0 4 0
+                    |> Expect.equal []
+        , test "zero pool size produces empty list" <|
+            \() ->
+                batchIndices 0 0 3
+                    |> Expect.equal []
+        , test "single task" <|
+            \() ->
+                batchIndices 0 4 1
+                    |> Expect.equal [ 0 ]
+        , test "single worker many tasks" <|
+            \() ->
+                batchIndices 0 1 5
+                    |> Expect.equal [ 0, 0, 0, 0, 0 ]
+        , test "wraps properly with offset start" <|
+            \() ->
+                batchIndices 3 4 5
+                    |> Expect.equal [ 3, 0, 1, 2, 3 ]
+        ]
+
+
+
+-- DEFAULT CONFIG
+
+
+defaultConfigTests : Test
+defaultConfigTests =
+    describe "defaultConfig"
+        [ test "uses provided script URL" <|
+            \() ->
+                (defaultConfig "worker.js" 4 (\_ -> ()) (\_ -> ())).scriptUrl
+                    |> Expect.equal "worker.js"
+        , test "clamps oversized pool" <|
+            \() ->
+                (defaultConfig "w.js" 200 (\_ -> ()) (\_ -> ())).size
+                    |> Expect.equal 64
+        , test "clamps zero pool to 1" <|
+            \() ->
+                (defaultConfig "w.js" 0 (\_ -> ()) (\_ -> ())).size
+                    |> Expect.equal 1
+        , test "preserves valid size" <|
+            \() ->
+                (defaultConfig "w.js" 8 (\_ -> ()) (\_ -> ())).size
+                    |> Expect.equal 8
+        , test "onReady callback accessible" <|
+            \() ->
+                let
+                    config = defaultConfig "w.js" 2 (\pid -> poolIdToInt pid) (\_ -> -1)
+                in
+                config.onReady (poolId 5)
+                    |> Expect.equal 5
+        , test "onError callback accessible" <|
+            \() ->
+                let
+                    config = defaultConfig "w.js" 2 (\_ -> "ok") (\err -> Worker.Error.toString err)
+                in
+                config.onError (SpawnError "fail")
+                    |> Expect.equal "Spawn error: fail"
+        ]
+
+
+typeAliasConstructorTests : Test
+typeAliasConstructorTests =
+    describe "type alias constructors"
+        [ test "PoolConfig positional constructor" <|
+            \() ->
+                let
+                    config =
+                        Worker.Pool.PoolConfig "worker.js" 4 (\pid -> "ready") (\err -> "error")
+                in
+                Expect.equal "worker.js" config.scriptUrl
+        , test "PoolConfig size field" <|
+            \() ->
+                let
+                    config =
+                        Worker.Pool.PoolConfig "w.js" 8 (\_ -> ()) (\_ -> ())
+                in
+                Expect.equal 8 config.size
+        , test "PoolConfig onReady callback" <|
+            \() ->
+                let
+                    config =
+                        Worker.Pool.PoolConfig "w.js" 2 (\pid -> poolIdToInt pid) (\_ -> -1)
+                in
+                config.onReady (poolId 3)
+                    |> Expect.equal 3
+        , test "PoolConfig onError callback" <|
+            \() ->
+                let
+                    config =
+                        Worker.Pool.PoolConfig "w.js" 2 (\_ -> -1) (\_ -> 42)
+                in
+                config.onError (SpawnError "x")
+                    |> Expect.equal 42
+        , test "PoolTask positional constructor" <|
+            \() ->
+                let
+                    task =
+                        Worker.Pool.PoolTask (Json.Encode.string "input") (\val -> "done")
+                in
+                task.onResult (Json.Encode.int 1)
+                    |> Expect.equal "done"
+        , test "PoolTask input field" <|
+            \() ->
+                let
+                    task =
+                        Worker.Pool.PoolTask (Json.Encode.int 42) (\_ -> "x")
+                in
+                Json.Decode.decodeValue Json.Decode.int task.input
+                    |> Expect.equal (Ok 42)
+        , test "PoolTask onResult callback" <|
+            \() ->
+                let
+                    task =
+                        Worker.Pool.PoolTask Json.Encode.null (\val ->
+                            case Json.Decode.decodeValue Json.Decode.string val of
+                                Ok s -> s
+                                Err _ -> "error"
+                        )
+                in
+                task.onResult (Json.Encode.string "result")
+                    |> Expect.equal "result"
+        ]

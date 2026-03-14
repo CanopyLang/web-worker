@@ -1,0 +1,108 @@
+module Main exposing (main)
+
+{-| A Platform.worker application that exercises the Worker effect manager.
+Spawns a worker, sends a message, listens for response, and terminates.
+This exercises init, onEffects, processCommands, processOneCommand,
+spawnWorker, finishSpawn, sendToWorker, terminateWorker, decodeSelfEvent,
+onSelfMsg, and the public API functions spawn/send/listen/terminate.
+-}
+
+import Bytes exposing (Bytes)
+import Json.Decode
+import Json.Encode
+import Platform
+import Worker exposing (WorkerId)
+import Worker.Error exposing (Error(..))
+
+
+type alias Model =
+    { worker : Maybe WorkerId
+    , received : Bool
+    , step : Int
+    }
+
+
+type Msg
+    = Spawned WorkerId
+    | SpawnFailed Error
+    | GotMessage Worker.IncomingMessage
+    | NoOp
+
+
+main : Program () Model Msg
+main =
+    Platform.worker
+        { init = init
+        , update = update
+        , subscriptions = subscriptions
+        }
+
+
+init : () -> ( Model, Cmd Msg )
+init _ =
+    ( Model Nothing False 0
+    , Cmd.batch
+        [ Worker.spawn
+            { scriptUrl = "/echo-worker.js"
+            , onSpawned = Spawned
+            , onError = SpawnFailed
+            }
+        , Worker.spawn
+            { scriptUrl = "javascript:void(0)"
+            , onSpawned = (\_ -> NoOp)
+            , onError = (\_ -> NoOp)
+            }
+        ]
+    )
+
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        Spawned wid ->
+            ( { model | worker = Just wid, step = 1 }
+            , Cmd.batch
+                [ Worker.send
+                    { workerId = wid
+                    , data = Json.Encode.string "hello"
+                    }
+                , Worker.sendWithTransfer
+                    { workerId = wid
+                    , data = Json.Encode.string "transfer"
+                    , transfer = []
+                    }
+                , Worker.terminate (Worker.workerId 9999)
+                ]
+            )
+
+        SpawnFailed _ ->
+            ( { model | step = model.step + 1 }, Cmd.none )
+
+        GotMessage incoming ->
+            let
+                newModel =
+                    { model | received = True, step = model.step + 1 }
+            in
+            case model.worker of
+                Just wid ->
+                    ( newModel, Worker.terminate wid )
+
+                Nothing ->
+                    ( newModel, Cmd.none )
+
+        NoOp ->
+            ( model, Cmd.none )
+
+
+subscriptions : Model -> Sub Msg
+subscriptions model =
+    case model.worker of
+        Just wid ->
+            Worker.listenAll
+                [ { workerId = wid
+                  , onMessage = GotMessage
+                  }
+                ]
+
+        Nothing ->
+            Sub.none

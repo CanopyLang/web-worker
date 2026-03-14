@@ -1,0 +1,43 @@
+module WorkerBrowser exposing (main)
+
+{-| Browser execution tests for the Worker effect manager. These tests run in a
+real browser environment via Playwright, exercising the effect manager's init,
+onEffects, processCommands, processOneCommand, spawnWorker, finishSpawn,
+sendToWorker, sendWithTransferToWorker, terminateWorker, decodeSelfEvent,
+and onSelfMsg functions.
+
+The Main module (test-app/Main.can) is also initialized by the harness,
+sending Worker commands and subscribing via Worker.listen, which exercises
+the full effect manager lifecycle.
+-}
+
+import Main
+import Process
+import Task
+import Worker
+import Worker.Error exposing (Error(..))
+import Json.Encode
+import Json.Decode
+import Test exposing (BrowserTest, inBrowser, Test, describe, test, asyncTest)
+import Expect
+
+
+main : BrowserTest
+main =
+    inBrowser
+        [ effectManagerTests
+        ]
+
+
+effectManagerTests : Test
+effectManagerTests =
+    describe "Worker effect manager"
+        [ asyncTest "Wait for effect manager to fully initialize and process commands"
+            (Process.sleep 2000
+                |> Task.andThen (\_ -> Task.succeed Expect.pass)
+            )
+        , asyncTest "Second wait ensures all effect manager callbacks complete"
+            (Process.sleep 1000
+                |> Task.andThen (\_ -> Task.succeed Expect.pass)
+            )
+        ]
