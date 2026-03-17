@@ -14,6 +14,7 @@ effect module Worker where { command = MyCmd, subscription = MySub } exposing
     , decodeMessage
     , workerId
     , workerIdToInt
+    , isAvailable
     , MySub(..)
     , MyCmd(..)
     , subMap
@@ -54,6 +55,7 @@ zero-copy transfer of ArrayBuffers via Transferable objects.
 foreign import javascript "external/worker.js" as WorkerFFI
 
 import Bytes exposing (Bytes)
+import Capability exposing (Available(..))
 import Dict exposing (Dict)
 import Json.Decode
 import Json.Encode
@@ -214,6 +216,18 @@ workerIdToInt wid =
 toListenMsg : (IncomingMessage -> msg) -> IncomingMessage -> msg
 toListenMsg onMessage incoming =
     onMessage incoming
+
+
+{-| Check whether Web Workers are available in this browser.
+
+Returns an Available value indicating the level of support.
+
+    Worker.isAvailable
+        |> Task.perform GotAvailability
+-}
+isAvailable : Task Never Available
+isAvailable =
+    WorkerFFI.isAvailable ()
 
 
 

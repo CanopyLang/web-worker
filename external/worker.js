@@ -152,3 +152,29 @@ var decodeSelfMsg = F2(function(decoder, value) {
 	var result = _Json_runHelp(decoder, value);
 	return _Result_isOk(result) ? _Maybe_Just(result.a) : _Maybe_Nothing;
 });
+
+
+// ============================================================================
+// FEATURE DETECTION
+// ============================================================================
+
+
+/**
+ * Check if Web Workers are available.
+ *
+ * @canopy-type () -> Task Never Capability.Available
+ * @name isAvailable
+ */
+var isAvailable = function(_unit) {
+	return _Scheduler_binding(function(callback) {
+		try {
+			if (typeof Worker !== 'undefined') {
+				callback(_Scheduler_succeed({ $: 'Supported' }));
+			} else {
+				callback(_Scheduler_succeed({ $: 'Unsupported' }));
+			}
+		} catch (e) {
+			callback(_Scheduler_succeed({ $: 'Unsupported' }));
+		}
+	});
+};
