@@ -272,14 +272,18 @@ cmdMap func cmd =
 -- STATE
 
 
-type alias State =
-    { workers : Dict Int WorkerEntry
+type alias State msg =
+    { workers : Dict Int (WorkerEntry msg)
     , nextId : Int
     }
 
 
-type alias WorkerEntry =
+{-| Per-worker state. `onMessage` is set from the active `listen` subscription
+for this worker; it is `Nothing` when no subscription is registered.
+-}
+type alias WorkerEntry msg =
     { handle : Json.Decode.Value
+    , onMessage : Maybe (IncomingMessage -> msg)
     }
 
 
@@ -287,7 +291,7 @@ type alias WorkerEntry =
 -- INIT
 
 
-init : Task Never State
+init : Task Never (State msg)
 init =
     Task.succeed (State Dict.empty 0)
 
@@ -296,24 +300,51 @@ init =
 -- ON EFFECTS
 
 
-onEffects : Platform.Router msg SelfMsg -> List (MyCmd msg) -> List (MySub msg) -> State -> Task Never State
+onEffects : Platform.Router msg SelfMsg -> List (MyCmd msg) -> List (MySub msg) -> State msg -> Task Never (State msg)
 onEffects router cmds subs state =
-    processCommands router cmds subs state
+    processCommands router cmds state
+        |> Task.andThen (updateListeners subs)
 
 
-processCommands : Platform.Router msg SelfMsg -> List (MyCmd msg) -> List (MySub msg) -> State -> Task Never State
-processCommands router cmds subs state =
+{-| Reconcile the active subscriptions into state so that onSelfMsg can
+look up the per-worker callback without needing the subs list.
+-}
+updateListeners : List (MySub msg) -> State msg -> Task Never (State msg)
+updateListeners subs state =
+    let
+        callbacksByWid =
+            List.foldl
+                (\sub acc ->
+                    case sub of
+                        Listen wid onMsg ->
+                            Dict.insert wid onMsg acc
+                )
+                Dict.empty
+                subs
+
+        updatedWorkers =
+            Dict.map
+                (\wid entry ->
+                    { entry | onMessage = Dict.get wid callbacksByWid }
+                )
+                state.workers
+    in
+    Task.succeed { state | workers = updatedWorkers }
+
+
+processCommands : Platform.Router msg SelfMsg -> List (MyCmd msg) -> State msg -> Task Never (State msg)
+processCommands router cmds state =
     case cmds of
         [] ->
             Task.succeed state
 
         cmd :: rest ->
-            processOneCommand router cmd subs state
-                |> Task.andThen (processCommands router rest subs)
+            processOneCommand router cmd state
+                |> Task.andThen (processCommands router rest)
 
 
-processOneCommand : Platform.Router msg SelfMsg -> MyCmd msg -> List (MySub msg) -> State -> Task Never State
-processOneCommand router cmd subs state =
+processOneCommand : Platform.Router msg SelfMsg -> MyCmd msg -> State msg -> Task Never (State msg)
+processOneCommand router cmd state =
     case cmd of
         Spawn url onSpawned onError ->
             spawnWorker router url onSpawned onError state
@@ -328,7 +359,7 @@ processOneCommand router cmd subs state =
             terminateWorker wid state
 
 
-spawnWorker : Platform.Router msg SelfMsg -> String -> (WorkerId -> msg) -> (Error -> msg) -> State -> Task Never State
+spawnWorker : Platform.Router msg SelfMsg -> String -> (WorkerId -> msg) -> (Error -> msg) -> State msg -> Task Never (State msg)
 spawnWorker router url onSpawned onError state =
     let
         wid =
@@ -341,7 +372,7 @@ spawnWorker router url onSpawned onError state =
         |> Task.andThen (finishSpawn router wid url onSpawned onError state)
 
 
-finishSpawn : Platform.Router msg SelfMsg -> Int -> String -> (WorkerId -> msg) -> (Error -> msg) -> State -> Json.Decode.Value -> Task Never State
+finishSpawn : Platform.Router msg SelfMsg -> Int -> String -> (WorkerId -> msg) -> (Error -> msg) -> State msg -> Json.Decode.Value -> Task Never (State msg)
 finishSpawn router wid url onSpawned onError state handle =
     if WorkerFFI.isNull handle then
         Platform.sendToApp router (onError (SpawnError ("Failed to create worker: " ++ url)))
@@ -350,7 +381,7 @@ finishSpawn router wid url onSpawned onError state handle =
     else
         let
             entry =
-                WorkerEntry handle
+                { handle = handle, onMessage = Nothing }
 
             newState =
                 { state
@@ -363,12 +394,12 @@ finishSpawn router wid url onSpawned onError state handle =
 
 
 {-| Discard a value and succeed with the given state. -}
-thenSucceed : State -> () -> Task Never State
+thenSucceed : State msg -> () -> Task Never (State msg)
 thenSucceed s _ =
     Task.succeed s
 
 
-sendToWorker : Int -> Json.Encode.Value -> State -> Task Never State
+sendToWorker : Int -> Json.Encode.Value -> State msg -> Task Never (State msg)
 sendToWorker wid data state =
     case Dict.get wid state.workers of
         Nothing ->
@@ -379,7 +410,7 @@ sendToWorker wid data state =
                 |> Task.andThen (\_ -> Task.succeed state)
 
 
-sendWithTransferToWorker : Int -> Json.Encode.Value -> List Bytes -> State -> Task Never State
+sendWithTransferToWorker : Int -> Json.Encode.Value -> List Bytes -> State msg -> Task Never (State msg)
 sendWithTransferToWorker wid data transfer state =
     case Dict.get wid state.workers of
         Nothing ->
@@ -390,7 +421,7 @@ sendWithTransferToWorker wid data transfer state =
                 |> Task.andThen (\_ -> Task.succeed state)
 
 
-terminateWorker : Int -> State -> Task Never State
+terminateWorker : Int -> State msg -> Task Never (State msg)
 terminateWorker wid state =
     case Dict.get wid state.workers of
         Nothing ->
@@ -417,14 +448,25 @@ decodeSelfEvent wid eventValue =
 -- SELF MSG
 
 
-onSelfMsg : Platform.Router msg SelfMsg -> SelfMsg -> State -> Task Never State
+onSelfMsg : Platform.Router msg SelfMsg -> SelfMsg -> State msg -> Task Never (State msg)
 onSelfMsg router selfMsg state =
     case selfMsg of
         WorkerMessage wid data ->
+            case Dict.get wid state.workers of
+                Nothing ->
+                    Task.succeed state
+
+                Just entry ->
+                    case entry.onMessage of
+                        Nothing ->
+                            Task.succeed state
+
+                        Just callback ->
+                            Platform.sendToApp router (callback { workerId = WorkerId wid, data = data })
+                                |> Task.andThen (\_ -> Task.succeed state)
+
+        WorkerErrorMsg _ _ _ ->
             Task.succeed state
 
-        WorkerErrorMsg wid message location ->
-            Task.succeed state
-
-        WorkerReady wid ->
+        WorkerReady _ ->
             Task.succeed state
